@@ -50,6 +50,25 @@ class Tests(unittest.TestCase):
     self.assertEqual(self.render(rt=Realtime(tu_time=TS,updates=(positive,)))["etat"],"renseigne")
     self.assertEqual(self.render(rt=Realtime(tu_time=TS,updates=(positive,c)))["etat"],"a_verifier")
     self.assertEqual(self.render([*ROWS,dict(ROWS[1],d=40000,a=41680)],rt=Realtime(tu_time=TS,updates=(c,)))["etat"],"prevu")
+ def test_departure_delay(self):
+    def record(time,delay,observed=TS,served=tuple(UIC),day="20261224",number="3338"):
+        return Update(number,day,"SCHEDULED",(),served,((time,delay),),observed)
+    def row(*updates,ts=TS,rows=ROWS):
+        return self.render(rows=rows,rt=Realtime(tu_time=ts,updates=updates))["train"]
+    for t,d,want in [(DEP,0,0),(None,0,0),(DEP,None,0),(DEP+600,600,600),(None,600,600),(DEP-120,-120,-120),(None,None,None),(DEP+60,0,None),(0,0,None),(DEP+30000,None,None)]:
+        u=record(t,d)
+        v=row(u)
+        self.assertEqual(v["retard_depart_s"],want,(t,d))
+        self.assertEqual(v["retard_depart_ts"],TS if want is not None else None)
+    a=record(DEP,0)
+    self.assertIsNone(row(a,record(DEP+60,60))["retard_depart_s"])
+    for u in (record(DEP,0,0),record(DEP,0,TS-601),record(DEP,0,TS+61),record(DEP,0,served=tuple(reversed(UIC))),record(DEP,0,day="20261223"),record(DEP,0,number="13338")):
+        self.assertIsNone(row(u)["retard_depart_s"])
+    self.assertIsNone(row(a,ts=TS-601)["retard_depart_s"])
+    self.assertIsNone(row(a,rows=[*ROWS,dict(ROWS[1],d=40000,a=41680)])["retard_depart_s"])
+    self.assertIsNone(row(a,Update("3338","20261224","CANCELED"))["retard_depart_s"])
+    warning=Alert("3338","20261224","UNKNOWN_EFFECT",((DEP-3600,DEP+3600),),"perturbation")
+    self.assertIsNone(self.render(rt=Realtime(tu_time=TS,sa_time=TS,updates=(a,),alerts=(warning,)))["train"]["retard_depart_s"])
  def test_alert(self):
     a=Alert("3338","","UNKNOWN_EFFECT",((DEP-3600,DEP+3600),),"suppression_possible")
     self.assertEqual(self.render(rt=Realtime(sa_time=TS,alerts=(a,)))["etat"],"a_verifier")

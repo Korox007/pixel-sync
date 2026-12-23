@@ -124,6 +124,8 @@ class Update:
     relationship:str
     skipped:tuple=()
     served:tuple=()
+    departures:tuple=()  # (heure Unix explicite ou None, retard secondes ou None)
+    observed:int|None=None  # timestamp individuel; None si absent
 
 @dataclass
 class Alert:
@@ -177,7 +179,7 @@ def fetch_rt(kind,now):
         elif kind=="trip-updates" and has(e,"trip_update"):
             u=e.trip_update;n=train_number(u.trip.trip_id)
             if not n:continue
-            skipped=[];served=[]
+            skipped=[];served=[];departures=[]
             for x in u.stop_time_update:
                 code=station(x.stop_id)
                 if not code:continue
@@ -185,8 +187,11 @@ def fetch_rt(kind,now):
                 if rel=="SKIPPED":skipped.append(code)
                 elif rel=="SCHEDULED":
                     ev=x.departure if code==UIC[0] else x.arrival
-                    if has(ev,"time") or has(ev,"delay"):served.append(code)
-            rows.append(Update(n,u.trip.start_date,enum_name(u.trip,"schedule_relationship"),tuple(skipped),tuple(served)))
+                    if has(ev,"time") or has(ev,"delay"):
+                        served.append(code)
+                        if code==UIC[0]:
+                            departures.append((ev.time if has(ev,"time") else None,ev.delay if has(ev,"delay") else None))
+            rows.append(Update(n,u.trip.start_date,enum_name(u.trip,"schedule_relationship"),tuple(skipped),tuple(served),tuple(departures),u.timestamp if has(u,"timestamp") else None))
     return int(f.header.timestamp),tuple(rows),len(f.entity)
 
 def get_rt(now):
@@ -232,6 +237,33 @@ def classify(r,day,now,rt,unique):
     if positive:return "renseigne","temps_reel_recu"
     return "prevu","horaire_theorique"
 
+def departure_delay(r,day,now,rt,unique,status):
+    """Retard PREVISIONNEL au depart de Caen.
+    Aucun delai invente : presence explicite et coherence des champs.
+    Une donnee individuelle perimee, un conflit, une identite ambigue ou
+    une perturbation prioritaire ne produit pas de confirmation positive.
+    """
+    if status!="renseigne" or not unique or not r["n"] or not fresh(rt.tu_time,now):
+        return None,None
+    dep=int(local_at(day,r["d"],now.tzinfo).timestamp())
+    matches=[u for u in rt.updates if u.number==r["n"] and u.day==day.strftime("%Y%m%d") and u.relationship=="SCHEDULED"]
+    delays=[];stamps=[]
+    for u in matches:
+        if u.skipped or u.served.count(UIC[0])!=1 or u.served.count(UIC[1])!=1 or u.served.index(UIC[0])>=u.served.index(UIC[1]) or len(u.departures)!=1:
+            return None,None
+        ts=u.observed if u.observed is not None else rt.tu_time
+        if not fresh(ts,now) or ts>rt.tu_time+60:return None,None
+        t,d=u.departures[0]
+        if t is not None and (type(t)!=int or t<=0):return None,None
+        if d is not None and type(d)!=int:return None,None
+        from_time=t-dep if t is not None else None
+        if d is not None and from_time is not None and d!=from_time:return None,None
+        value=d if d is not None else from_time
+        if value is None or not -21600<=value<=21600:return None,None
+        delays.append(value);stamps.append(ts)
+    if not delays or len(set(delays))!=1:return None,None
+    return delays[0],min(stamps)
+
 def closest(rows):
     cand=[x for x in rows if abs(x["d"]-TARGET)<=TOL]
     return min(cand,key=lambda x:(abs(x["d"]-TARGET),x["d"],x["a"],x["n"])) if cand else None
@@ -248,8 +280,10 @@ def build(now,day,rows,gen,rt,prior=None):
         counts={}
         for x in rows:counts[x["n"]]=counts.get(x["n"],0)+1
         def annotated(x):
-            status,why=classify(x,day,now,rt,counts[x["n"]]==1)
-            return dict(x,etat=status,raison=why)
+            unique=counts[x["n"]]==1
+            status,why=classify(x,day,now,rt,unique)
+            delay,observed=departure_delay(x,day,now,rt,unique,status)
+            return dict(x,etat=status,raison=why,retard_depart_s=delay,retard_depart_ts=observed)
         if picked:
             chosen=annotated(picked)
             state,reason=chosen["etat"],chosen["raison"]
@@ -257,6 +291,7 @@ def build(now,day,rows,gen,rt,prior=None):
             # flux temps reel ne l'annonce plus. Exiger un retour positif date.
             if prior and prior.get("jour")==day.isoformat() and isinstance(prior.get("train"),dict) and prior["train"].get("n")==picked["n"] and prior.get("raison") in ("suppression_structuree","suppression_possible","alerte_precedente","sources_contradictoires") and state=="prevu":
                 state=chosen["etat"]="a_verifier";reason=chosen["raison"]="alerte_precedente"
+                chosen["retard_depart_s"]=chosen["retard_depart_ts"]=None
         else:
             cutoff=local_at(day-timedelta(days=1),17*3600,now.tzinfo)
             if active and (not gen or gen<cutoff):
@@ -311,7 +346,8 @@ def main():
     tmp=a.sortie.with_suffix(a.sortie.suffix+".tmp");tmp.write_text(s,encoding="utf-8");tmp.replace(a.sortie)
     print("Trajet :",out["jour"],"|",out["etat"],"|",out["raison"],"| surveillance :",out["surveillance"])
     for key in ("avant","train","apres"):
-        x=out[key];print(key+":",f"{clock(x['d'])} -> {clock(x['a'])} ({x['etat']})" if x else "aucun")
+        x=out[key]
+        print(key+":",f"{clock(x['d'])} -> {clock(x['a'])} ({x['etat']}) | retard depart (s): {x['retard_depart_s']}" if x else "aucun")
     print("Fichier :",a.sortie.resolve())
     return 0
 if __name__=="__main__":sys.exit(main())
